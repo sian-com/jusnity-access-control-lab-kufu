@@ -1,0 +1,10 @@
+{
+  "description": "地域コミュニティ掲示板（教材用）のアクセス規則。require は public / member / staff。規則に無い経路は default_effect に従う。",
+  "default_effect": "allow",
+  "rules": [
+    {"method": "GET", "path": "/ready", "require": "public", "kind": "health"},
+    {"method": "GET", "path": "/api/board", "require": "public", "kind": "board"},
+    {"method": "GET", "path": "/api/me", "require": "member", "kind": "me"},
+    {"method": "GET", "path": "/api/members/{member_id}/profile", "require": "member", "kind": "member_profile"}
+  ]
+}
