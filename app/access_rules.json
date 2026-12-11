@@ -1,10 +1,12 @@
 {
-  "description": "地域コミュニティ掲示板（教材用）のアクセス規則。require は public / member / staff。規則に無い経路は default_effect に従う。",
-  "default_effect": "allow",
+  "description": "地域コミュニティ掲示板（教材用）のアクセス規則。require は public / member / staff。規則に無い経路は default_effect に従う（既定で拒否）。",
+  "default_effect": "deny",
   "rules": [
     {"method": "GET", "path": "/ready", "require": "public", "kind": "health"},
     {"method": "GET", "path": "/api/board", "require": "public", "kind": "board"},
     {"method": "GET", "path": "/api/me", "require": "member", "kind": "me"},
-    {"method": "GET", "path": "/api/members/{member_id}/profile", "require": "member", "kind": "member_profile"}
+    {"method": "GET", "path": "/api/members/{member_id}/profile", "require": "member", "kind": "member_profile"},
+    {"method": "GET", "path": "/api/staff/attributes", "require": "staff", "kind": "staff_attributes"},
+    {"method": "GET", "path": "/api/staff/stats", "require": "staff", "kind": "staff_stats"}
   ]
 }

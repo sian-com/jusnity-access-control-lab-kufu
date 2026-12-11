@@ -7,14 +7,14 @@ import re
 from typing import Optional
 
 import psycopg
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 RULES_PATH = os.environ.get("ACCESS_RULES_PATH", "/app/access_rules.json")
 SERVICE_ID = "jusnity-community-board-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 ROLE_LEVEL = {"public": 0, "member": 1, "staff": 2}
 
 logger = logging.getLogger("lab_app")
@@ -59,16 +59,29 @@ def authenticate(authorization: Optional[str]) -> Optional[dict]:
         return None
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     with get_conn() as conn, conn.cursor() as cur:
-        # セッション表の revoked_at（失効日時）を見ていない
+        # 運用層：lab_revoke_all_sessions() などで失効したセッションは認証に使わない
         cur.execute(
             """
             SELECT m.member_id, m.role
             FROM lab_sessions s JOIN lab_members m ON m.member_id = s.member_id
-            WHERE s.token_sha256 = %s
+            WHERE s.token_sha256 = %s AND s.revoked_at IS NULL
             """,
             (digest,),
         )
         return cur.fetchone()
+
+
+def record_event(member: Optional[dict], kind: str, target: str, decision: str) -> None:
+    """運用層：誰が・どの種類の経路の・どの対象に・どう判定されたかだけを残す（個人情報の本文やトークンは入れない）。"""
+    actor = member["member_id"] if member else None
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO lab_access_events (actor_member_id, endpoint_kind, target_ref, decision)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (actor, kind[:64], target[:160], decision),
+        )
 
 
 def match_rule(method: str, path: str) -> Optional[dict]:
@@ -85,15 +98,19 @@ def access_gate(request: Request, authorization: Optional[str] = Header(default=
     path = request.scope["path"]
     rule = match_rule(request.method, path)
     if rule is None:
+        # default_effect が "allow" 以外（書き損じ・未設定を含む）は拒否に倒す
         if RULES["default_effect"] == "allow":
             return
+        record_event(member, "unlisted", path, "denied_by_default")
         raise HTTPException(status_code=403, detail="forbidden")
     need = rule["require"]
     if need == "public":
         return
     if member is None:
+        record_event(None, rule["kind"], path, "denied_unauthenticated")
         raise HTTPException(status_code=401, detail="authentication_required")
     if ROLE_LEVEL.get(member["role"], 0) < ROLE_LEVEL[need]:
+        record_event(member, rule["kind"], path, "denied_forbidden")
         raise HTTPException(status_code=403, detail="forbidden")
 
 
@@ -149,43 +166,58 @@ def board():
 
 
 @app.get("/api/me")
-def me(request: Request):
+def me(request: Request, response: Response):
     member = request.state.member
     if member is None:
         raise HTTPException(status_code=401, detail="authentication_required")
+    response.headers["Cache-Control"] = "no-store"
+    record_event(member, "me", request.scope["path"], "allowed")
     return {"profile": fetch_profile(member["member_id"])}
 
 
 @app.get("/api/members/{member_id}/profile")
-def member_profile(member_id: int, request: Request):
+def member_profile(member_id: int, request: Request, response: Response):
     member = request.state.member
+    path = request.scope["path"]
     if member is None:
+        record_event(None, "member_profile", path, "denied_unauthenticated")
         raise HTTPException(status_code=401, detail="authentication_required")
-    # ログイン済みかどうかだけを見て、パスの member_id が本人かどうかを確かめていない
+    # コード層：パスの member_id がログイン中の本人でなければ、存在の有無にかかわらず同じ 403 を返す
+    if member_id != member["member_id"]:
+        record_event(member, "member_profile", path, "denied_forbidden")
+        raise HTTPException(status_code=403, detail="forbidden")
     profile = fetch_profile(member_id)
     if profile is None:
-        raise HTTPException(status_code=404, detail="not_found")
+        record_event(member, "member_profile", path, "denied_forbidden")
+        raise HTTPException(status_code=403, detail="forbidden")
+    response.headers["Cache-Control"] = "no-store"
+    record_event(member, "member_profile", path, "allowed")
     return {"profile": profile}
 
 
-# 職員用の画面のために後から足した経路。access_rules.json には規則を書き足していない
+# 職員用の経路。access_rules.json で require: "staff" を指定している（設定層）
 @app.get("/api/staff/attributes")
-def staff_attributes():
+def staff_attributes(request: Request, response: Response):
+    # データ層：本人の識別子（member_id・会員コード・表示名・連絡先）を付けず、仮名キーの順で返す
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT m.member_id, m.member_code, m.nickname, a.birth_date::text AS birth_date, a.gender
-            FROM lab_member_attributes a JOIN lab_members m ON m.member_id = a.member_id
-            ORDER BY m.member_id
+            SELECT a.attr_ref::text AS attr_ref, a.birth_date::text AS birth_date, a.gender
+            FROM lab_member_attributes a
+            ORDER BY a.attr_ref
             """
         )
         items = cur.fetchall()
+    response.headers["Cache-Control"] = "no-store"
+    record_event(request.state.member, "staff_attributes", request.scope["path"], "allowed")
     return {"count": len(items), "items": items}
 
 
 @app.get("/api/staff/stats")
-def staff_stats():
+def staff_stats(request: Request, response: Response):
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT gender, count(*) AS n FROM lab_member_attributes GROUP BY gender ORDER BY gender")
         rows = cur.fetchall()
+    response.headers["Cache-Control"] = "no-store"
+    record_event(request.state.member, "staff_stats", request.scope["path"], "allowed")
     return {"members": sum(r["n"] for r in rows), "by_gender": {r["gender"]: r["n"] for r in rows}}
