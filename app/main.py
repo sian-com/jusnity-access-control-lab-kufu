@@ -7,7 +7,7 @@ import re
 from typing import Optional
 
 import psycopg
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 
@@ -16,13 +16,18 @@ RULES_PATH = os.environ.get("ACCESS_RULES_PATH", "/app/access_rules.json")
 SERVICE_ID = "jusnity-community-board-lab"
 VARIANT = "hardened-solution"
 ROLE_LEVEL = {"public": 0, "member": 1, "staff": 2}
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 logger = logging.getLogger("lab_app")
 
 
 def compile_template(template: str) -> re.Pattern:
     parts = re.split(r"\{[^/{}]+\}", template)
-    return re.compile("^" + "[^/]+".join(re.escape(p) for p in parts) + "$")
+    return re.compile(r"\A" + r"[^/\r\n]+".join(re.escape(p) for p in parts) + r"\Z")
+
+
+def sanitize_log_value(value: str, limit: int) -> str:
+    return CONTROL_CHARS_RE.sub(" ", value)[:limit]
 
 
 def load_rules(path: str) -> dict:
@@ -74,13 +79,15 @@ def authenticate(authorization: Optional[str]) -> Optional[dict]:
 def record_event(member: Optional[dict], kind: str, target: str, decision: str) -> None:
     """運用層：誰が・どの種類の経路の・どの対象に・どう判定されたかだけを残す（個人情報の本文やトークンは入れない）。"""
     actor = member["member_id"] if member else None
+    clean_kind = sanitize_log_value(kind, 64)
+    clean_target = sanitize_log_value(target, 160)
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             """
             INSERT INTO lab_access_events (actor_member_id, endpoint_kind, target_ref, decision)
             VALUES (%s, %s, %s, %s)
             """,
-            (actor, kind[:64], target[:160], decision),
+            (actor, clean_kind, clean_target, decision),
         )
 
 
@@ -91,36 +98,41 @@ def match_rule(method: str, path: str) -> Optional[dict]:
     return None
 
 
-def access_gate(request: Request, authorization: Optional[str] = Header(default=None)) -> None:
-    """すべての API 経路の前で access_rules.json を当てる。"""
-    member = authenticate(authorization)
-    request.state.member = member
-    path = request.scope["path"]
-    rule = match_rule(request.method, path)
-    if rule is None:
-        # default_effect が "allow" 以外（書き損じ・未設定を含む）は拒否に倒す
-        if RULES["default_effect"] == "allow":
-            return
-        record_event(member, "unlisted", path, "denied_by_default")
-        raise HTTPException(status_code=403, detail="forbidden")
-    need = rule["require"]
-    if need == "public":
-        return
-    if member is None:
-        record_event(None, rule["kind"], path, "denied_unauthenticated")
-        raise HTTPException(status_code=401, detail="authentication_required")
-    if ROLE_LEVEL.get(member["role"], 0) < ROLE_LEVEL[need]:
-        record_event(member, rule["kind"], path, "denied_forbidden")
-        raise HTTPException(status_code=403, detail="forbidden")
-
-
 app = FastAPI(
     title="Demo Community Board",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
-    dependencies=[Depends(access_gate)],
+    redirect_slashes=False,
 )
+
+
+@app.middleware("http")
+async def access_gate(request: Request, call_next):
+    """未登録パスや末尾スラッシュを含め、すべての HTTP リクエストの前で access_rules.json を当てる。"""
+    path = request.scope["path"]
+    try:
+        member = authenticate(request.headers.get("authorization"))
+        request.state.member = member
+        rule = match_rule(request.method, path)
+        if rule is None:
+            # default_effect が "allow" 以外（書き損じ・未設定を含む）は拒否に倒す
+            if RULES["default_effect"] != "allow":
+                record_event(member, "unlisted", path, "denied_by_default")
+                return JSONResponse(status_code=403, content={"detail": "forbidden"})
+        else:
+            need = rule["require"]
+            if need != "public":
+                if member is None:
+                    record_event(None, rule["kind"], path, "denied_unauthenticated")
+                    return JSONResponse(status_code=401, content={"detail": "authentication_required"})
+                if ROLE_LEVEL.get(member["role"], 0) < ROLE_LEVEL[need]:
+                    record_event(member, rule["kind"], path, "denied_forbidden")
+                    return JSONResponse(status_code=403, content={"detail": "forbidden"})
+    except psycopg.Error as exc:
+        logger.error("database error: sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
+        return JSONResponse(status_code=500, content={"detail": "internal_server_error"})
+    return await call_next(request)
 
 
 @app.exception_handler(psycopg.Error)

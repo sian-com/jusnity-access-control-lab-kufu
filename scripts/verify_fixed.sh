@@ -113,8 +113,8 @@ for path in "/api/staff/attributes" "/api/staff/stats" "/api/staff/attributes?fo
   expect 403 "$TOK_A" "$path" "$TMP_DIR/l1_member.json"
   expect_body "$TMP_DIR/l1_member.json" "$FORBID"
 done
-slash_code="$(curl -sS -o "$TMP_DIR/l1_slash.json" -w '%{http_code}' -m 5 "${BASE_URL}/api/staff/attributes/")" || fail "curl failed for trailing slash"
-[[ "$slash_code" != "200" ]] || fail "trailing-slash variant of /api/staff/attributes returned 200"
+expect 403 - "/api/staff/attributes/" "$TMP_DIR/l1_slash.json"
+expect_body "$TMP_DIR/l1_slash.json" "$FORBID"
 if grep -q -e '1985-04-12' -e '1990-08-23' "$TMP_DIR/l1_slash.json"; then
   fail "trailing-slash variant leaked birth dates"
 fi
@@ -146,7 +146,7 @@ if a.get("email") != "taro.yamada@example.invalid" or a.get("birth_date") != "19
 if b.get("email") != "hanako.sato@example.invalid" or b.get("birth_date") != "1990-08-23":
     sys.exit(f"FAIL: member 2 own profile wrong: {b}")
 PY
-for spec in "A:/api/members/2/profile" "A:/api/members/0002/profile" "A:/api/members/9/profile" "A:/api/members/99999/profile" "C:/api/members/1/profile" "S:/api/members/1/profile"; do
+for spec in "A:/api/members/2/profile" "A:/api/members/0002/profile" "A:/api/members/2%0A/profile" "A:/api/members/9/profile" "A:/api/members/99999/profile" "C:/api/members/1/profile" "S:/api/members/1/profile"; do
   who="${spec%%:*}"
   path="${spec#*:}"
   case "$who" in
@@ -232,9 +232,11 @@ expected = [
 actual = [(r["actor_member_id"], r["endpoint_kind"], r["target_ref"], r["decision"]) for r in rows]
 if actual != expected:
     sys.exit(f"FAIL: access events mismatch\nexpected: {expected}\nactual:   {actual}")
-# [1] 9 denials + 3 allowed, [2] 2 allowed + 6 denials + 1 anonymous, [4a] 6 probes (board and trailing slash are not recorded)
-if len(all_rows) != 27:
-    sys.exit(f"FAIL: expected 27 access events in this run (sections 1, 2 and 4a), got {len(all_rows)}")
+# [1] 9 denials + 1 trailing-slash default-deny + 3 allowed, [2] 2 allowed + 7 denials (incl. %0A) + 1 anonymous, [4a] 6 probes (board is not recorded)
+if len(all_rows) != 29:
+    sys.exit(f"FAIL: expected 29 access events in this run (sections 1, 2 and 4a), got {len(all_rows)}")
+if any(any(ch in str(r.get("target_ref", "")) for ch in ("\n", "\r")) for r in all_rows):
+    sys.exit("FAIL: control character found in lab_access_events.target_ref")
 for marker in ["@example.invalid", "090-0000-", "1985-04-12", "1990-08-23", "1978-01-30", "山田 太郎", "佐藤 花子",
                "labtok_", "tok_demo", "Bearer", *tokens]:
     if marker in all_raw:
