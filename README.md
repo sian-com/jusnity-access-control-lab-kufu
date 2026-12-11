@@ -77,6 +77,8 @@ curl -s http://127.0.0.1:21680/api/staff/attributes
 curl -s -H 'Authorization: Bearer tok_demo_member_a' http://127.0.0.1:21680/api/members/2/profile
 ```
 
+`reproduce.sh`も最後に`lab_revoke_all_sessions()`を実行するため、DBボリューム上のデモトークンは失効済みになります（`main`は`revoked_at`を見ないため直後の手動`curl`は通りますが、手順2で`revoked_at`の検査を足したあとにデモトークンで手動確認するときは、`docker compose down -v`でボリュームを作り直してから`docker compose up -d --build`してください）。
+
 ### 2. 4つの層を修正する
 
 1. **設定層**：`app/access_rules.json`を既定で拒否（`default_effect: "deny"`）にし、`/api/staff/attributes`と`/api/staff/stats`を職員（`require: "staff"`）だけに許す規則を足すこと。未ログインは401、一般会員は403で拒否し、公開掲示板（`/api/board`）と本人のプロフィールは今までどおり使えること。
